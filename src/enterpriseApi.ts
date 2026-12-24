@@ -1,7 +1,9 @@
-import * as https from "https";
-import { EnterpriseSnapshot, ExtensionError } from "./types";
+import { getJson } from "./http";
+import { EnterpriseSnapshot, ExtensionError, isExtensionError } from "./types";
 
 const CLAUDE_HOST = "claude.ai";
+/** How long to remember that account-UUID discovery failed before trying again. */
+const NEGATIVE_CACHE_MS = 60 * 60 * 1000;
 
 interface OverageResponse {
   monthly_credit_limit?: number;
@@ -16,72 +18,50 @@ interface AccountResponse {
   [key: string]: unknown;
 }
 
-async function fetchJson<T>(
-  token: string,
-  path: string
-): Promise<T | ExtensionError> {
-  return new Promise((resolve) => {
-    const options: https.RequestOptions = {
-      hostname: CLAUDE_HOST,
-      path,
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "User-Agent": "vscode-claude-usage-monitor/1.0.0",
-      },
-      timeout: 10000,
-    };
-
-    const req = https.request(options, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { body += chunk; });
-      res.on("end", () => {
-        const status = res.statusCode ?? 0;
-        if (status === 401 || status === 403) {
-          resolve({ kind: "token-expired", message: `claude.ai returned HTTP ${status} — Bearer token auth may not be supported on this endpoint.`, httpStatus: status });
-          return;
-        }
-        if (status < 200 || status >= 300) {
-          resolve({ kind: "api-error", message: `claude.ai HTTP ${status}`, httpStatus: status });
-          return;
-        }
-        try {
-          resolve(JSON.parse(body) as T);
-        } catch {
-          resolve({ kind: "parse-error", message: "Failed to parse claude.ai response." });
-        }
-      });
-    });
-
-    req.on("timeout", () => { req.destroy(); resolve({ kind: "network-error", message: "claude.ai request timed out." }); });
-    req.on("error", (e: Error) => resolve({ kind: "network-error", message: e.message }));
-    req.end();
+function fetchJson<T extends object>(token: string, path: string): Promise<T | ExtensionError> {
+  return getJson<T>({
+    host: CLAUDE_HOST,
+    path,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    label: "claude.ai",
+    authErrorMessage: "claude.ai rejected the request — Bearer token auth may not be supported on this endpoint.",
+    timeoutMs: 10_000,
   });
 }
 
-function isError(v: unknown): v is ExtensionError {
-  return typeof (v as ExtensionError).kind === "string";
-}
+// Discovery can hit three endpoints, so cache the outcome for the current token.
+let accountUuidCache: { token: string; uuid: string | null; expiresAt: number } | null = null;
 
-// Try to discover the account UUID from a few common claude.ai profile endpoints.
-// Returns null if none respond with a recognisable UUID field.
-export async function fetchAccountUuid(token: string): Promise<string | null> {
-  const candidates = [
-    "/api/account",
-    "/api/auth/current_user",
-    "/api/bootstrap",
-  ];
-
-  for (const path of candidates) {
-    const result = await fetchJson<AccountResponse>(token, path);
-    if (isError(result)) { continue; }
-    const uuid = result.uuid ?? result.id ?? result.account_uuid;
-    if (typeof uuid === "string" && uuid.length > 0) { return uuid; }
+/**
+ * Try to discover the account UUID from a few common claude.ai profile endpoints.
+ * Returns null if none respond with a recognisable UUID field.
+ */
+export async function fetchAccountUuid(token: string, now: number = Date.now()): Promise<string | null> {
+  if (accountUuidCache && accountUuidCache.token === token && accountUuidCache.expiresAt > now) {
+    return accountUuidCache.uuid;
   }
 
-  return null;
+  const candidates = ["/api/account", "/api/auth/current_user", "/api/bootstrap"];
+  let found: string | null = null;
+  for (const path of candidates) {
+    const result = await fetchJson<AccountResponse>(token, path);
+    if (isExtensionError(result)) { continue; }
+    const uuid = result.uuid ?? result.id ?? result.account_uuid;
+    if (typeof uuid === "string" && uuid.length > 0) {
+      found = uuid;
+      break;
+    }
+  }
+
+  accountUuidCache = {
+    token,
+    uuid: found,
+    expiresAt: found ? Number.POSITIVE_INFINITY : now + NEGATIVE_CACHE_MS,
+  };
+  return found;
 }
 
 export async function fetchEnterpriseSpend(
@@ -94,7 +74,7 @@ export async function fetchEnterpriseSpend(
     `?account_uuid=${encodeURIComponent(accountUuid)}`;
 
   const result = await fetchJson<OverageResponse>(token, path);
-  if (isError(result)) { return result; }
+  if (isExtensionError(result)) { return result; }
 
   const { usage_credits, monthly_credit_limit } = result;
   if (typeof usage_credits !== "number" || typeof monthly_credit_limit !== "number") {
@@ -109,10 +89,4 @@ export async function fetchEnterpriseSpend(
     monthlyLimit: monthly_credit_limit,
     fetchedAt: new Date(),
   };
-}
-
-export function isEnterpriseError(
-  v: EnterpriseSnapshot | ExtensionError
-): v is ExtensionError {
-  return typeof (v as ExtensionError).kind === "string";
 }

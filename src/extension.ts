@@ -1,123 +1,121 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { ClaudeUsageStatusBar } from "./statusBar";
-import { fetchUsage, isExtensionError, normalizeResponse } from "./usageApi";
-import { fetchAdminUsage, isAdminError } from "./adminApi";
-import { fetchAccountUuid, fetchEnterpriseSpend, isEnterpriseError } from "./enterpriseApi";
-import { resolveToken, promptForManualToken, getCredentialsFilePaths } from "./tokenProvider";
+import { fetchUsage, normalizeResponse } from "./usageApi";
+import { fetchAdminUsage } from "./adminApi";
+import { fetchAccountUuid, fetchEnterpriseSpend } from "./enterpriseApi";
+import {
+  resolveToken, promptForManualToken, clearManualToken, migrateManualTokenSetting, MANUAL_TOKEN_SECRET_KEY,
+} from "./tokenProvider";
+import { getCredentialsFilePaths, isTokenExpired } from "./credentials";
 import { RefreshScheduler } from "./refreshScheduler";
 import { DetailPanel } from "./detailPanel";
 import { ErrorHandler } from "./errorHandler";
+import { HistoryStore } from "./historyStore";
+import { setUserAgent } from "./http";
 import { getConfig, onConfigChange } from "./config";
-import { UsageSnapshot, AdminSnapshot, EnterpriseSnapshot, HistoryTuple, DailyAggregate } from "./types";
+import {
+  AnySnapshot, ExtensionConfig, ExtensionError, TokenSource, UsageWindow, isExtensionError,
+} from "./types";
 
+/** Wait this long after Claude Code rewrites its credentials (it may write several times). */
+const CREDENTIALS_DEBOUNCE_MS = 1_000;
+/** Retry interval while waiting for Claude Code to refresh an expired token. */
+const TOKEN_REFRESH_RETRY_MS = 30_000;
+/** Minimum back-off after a 429. */
+const MIN_RATE_LIMIT_BACKOFF_MS = 10_000;
+/** Refresh shortly after an exhausted window's countdown reaches zero. */
+const COOLDOWN_END_REFRESH_MS = 15_000;
+
+let context: vscode.ExtensionContext;
 let statusBar: ClaudeUsageStatusBar;
 let scheduler: RefreshScheduler;
 let errorHandler: ErrorHandler;
-let lastSnapshot: UsageSnapshot | null = null;
-let lastAdminSnapshot: AdminSnapshot | null = null;
-let lastEnterpriseSnapshot: EnterpriseSnapshot | null = null;
-let extensionUri: vscode.Uri;
-let extensionContext!: vscode.ExtensionContext;
+let historyStore: HistoryStore;
 
-// Track whether we've shown a persistent error notification to avoid spamming
-let lastErrorKind: string | null = null;
+// Last successful result, and the current error (if the latest refresh failed)
+let lastState: AnySnapshot = null;
+let lastError: ExtensionError | null = null;
+// Kind of the last error we notified about, so repeated failures don't spam popups
+let lastNotifiedErrorKind: ExtensionError["kind"] | null = null;
 
-// --- History storage ---
-const HISTORY_KEY = "claudeMeter.history";
-const DAILY_KEY   = "claudeMeter.daily";
-const MAX_HISTORY = 60;  // ~10h at 10-min default intervals
-const MAX_DAILY   = 90;  // 3 months of days
-
-function localDateStr(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-function appendHistory(entry: HistoryTuple): void {
-  const h: HistoryTuple[] = extensionContext.globalState.get(HISTORY_KEY, []);
-  h.push(entry);
-  if (h.length > MAX_HISTORY) { h.splice(0, h.length - MAX_HISTORY); }
-  void extensionContext.globalState.update(HISTORY_KEY, h);
-}
-
-function updateDaily(slot1: number | null, slot2: number | null): void {
-  const today = localDateStr();
-  const d: DailyAggregate[] = extensionContext.globalState.get(DAILY_KEY, []);
-  const last = d[d.length - 1];
-  if (last && last[0] === today) {
-    // Peak for slot1, latest for slot2
-    last[1] = last[1] === null ? slot1 : slot1 === null ? last[1] : Math.max(last[1], slot1);
-    last[2] = slot2;
-  } else {
-    d.push([today, slot1, slot2]);
-    if (d.length > MAX_DAILY) { d.splice(0, d.length - MAX_DAILY); }
-  }
-  void extensionContext.globalState.update(DAILY_KEY, d);
-}
-
-function getHistory(): HistoryTuple[] {
-  return extensionContext.globalState.get<HistoryTuple[]>(HISTORY_KEY, []);
-}
-
-function getDaily(): DailyAggregate[] {
-  return extensionContext.globalState.get<DailyAggregate[]>(DAILY_KEY, []);
-}
-
-export function activate(context: vscode.ExtensionContext): void {
-  extensionContext = context;
-  extensionUri = context.extensionUri;
+export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
+  context = ctx;
+  setUserAgent(`claude-meter/${String((ctx.extension.packageJSON as { version?: string }).version ?? "dev")}`);
   errorHandler = new ErrorHandler();
+  historyStore = new HistoryStore(ctx.globalState);
 
   const config = getConfig();
-  statusBar = new ClaudeUsageStatusBar(config);
+  statusBar = createStatusBar(config);
   statusBar.showLoading();
 
-  context.subscriptions.push(
+  scheduler = new RefreshScheduler(performRefresh, (err) => {
+    console.error("Claude Meter: refresh failed", err);
+  });
+
+  ctx.subscriptions.push(
+    { dispose: () => statusBar.dispose() },
+    scheduler,
+    { dispose: () => DetailPanel.disposeCurrent() },
+
     vscode.commands.registerCommand("claudeMeter.refresh", () => {
-      void performRefresh();
+      lastNotifiedErrorKind = null;
+      statusBar.showLoading();
+      void scheduler.trigger();
     }),
 
     vscode.commands.registerCommand("claudeMeter.showDetails", () => {
-      const cfg = getConfig();
-      const history = { recent: getHistory(), daily: getDaily() };
-      if (lastAdminSnapshot) {
-        DetailPanel.show({ kind: "admin", data: lastAdminSnapshot }, extensionUri, history, cfg);
-      } else if (lastEnterpriseSnapshot) {
-        DetailPanel.show({ kind: "enterprise", data: lastEnterpriseSnapshot }, extensionUri, history, cfg);
-      } else if (lastSnapshot) {
-        DetailPanel.show({ kind: "oauth", data: lastSnapshot }, extensionUri, history, cfg);
-      } else {
-        DetailPanel.show(null, extensionUri, history, cfg);
+      DetailPanel.show(lastState, historyStore.get(), getConfig());
+    }),
+
+    // Saving or clearing the secret fires secrets.onDidChange, which refreshes.
+    vscode.commands.registerCommand("claudeMeter.configure", async () => {
+      if (await promptForManualToken(ctx.secrets)) {
+        lastNotifiedErrorKind = null;
       }
     }),
 
-    vscode.commands.registerCommand("claudeMeter.configure", async () => {
-      await promptForManualToken();
-      lastErrorKind = null;
-      void performRefresh();
+    vscode.commands.registerCommand("claudeMeter.clearToken", async () => {
+      await clearManualToken(ctx.secrets);
+      lastNotifiedErrorKind = null;
+      // onDidChange may not fire if nothing was stored; a duplicate trigger is coalesced.
+      void scheduler.trigger();
+      void vscode.window.showInformationMessage("Claude Meter: Saved token cleared.");
     }),
 
-    vscode.commands.registerCommand("claudeMeter.clearToken", async () => {
-      await vscode.workspace
-        .getConfiguration("claudeMeter")
-        .update("manualToken", "", vscode.ConfigurationTarget.Global);
-      vscode.window.showInformationMessage(
-        "Claude Meter: Manual token cleared."
-      );
+    ctx.secrets.onDidChange((e) => {
+      if (e.key === MANUAL_TOKEN_SECRET_KEY) {
+        lastNotifiedErrorKind = null;
+        void scheduler.trigger();
+      }
     })
   );
 
-  // Watch for config changes: restart scheduler and re-fetch
-  onConfigChange(() => {
-    const newConfig = getConfig();
-    scheduler.start(newConfig);
-    lastErrorKind = null;
-    void performRefresh();
-  }, context.subscriptions);
+  onConfigChange((affects) => {
+    const cfg = getConfig();
 
-  scheduler = new RefreshScheduler(performRefresh);
-  scheduler.start(config);
+    if (affects("manualToken")) {
+      // Someone put a token in the legacy plaintext setting: move it to secure storage.
+      void migrateLegacyToken();
+    }
+    if (affects("statusBarPosition") || affects("statusBarPriority")) {
+      // Alignment and priority are fixed at creation, so recreate the item.
+      statusBar.dispose();
+      statusBar = createStatusBar(cfg);
+      render(cfg);
+    }
+    if (affects("refreshIntervalMinutes")) {
+      scheduler.start(cfg.refreshIntervalMinutes);
+    }
+
+    if (affects("refreshIntervalMinutes") || affects("accountUuid")) {
+      lastNotifiedErrorKind = null;
+      void scheduler.trigger();
+    } else {
+      // Display-only settings: re-render from the data we already have.
+      render(cfg);
+    }
+  }, ctx.subscriptions);
 
   // Watch credential files so a Claude Code token refresh triggers an immediate re-fetch
   for (const credPath of getCredentialsFilePaths()) {
@@ -127,197 +125,200 @@ export function activate(context: vscode.ExtensionContext): void {
     );
     const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
     const onCredChange = () => {
-      lastErrorKind = null; // allow errors to surface again after a credential update
-      void performRefresh();
+      lastNotifiedErrorKind = null; // allow errors to surface again after a credential update
+      scheduler.triggerDebounced(CREDENTIALS_DEBOUNCE_MS);
     };
-    context.subscriptions.push(watcher, watcher.onDidCreate(onCredChange), watcher.onDidChange(onCredChange));
+    ctx.subscriptions.push(watcher, watcher.onDidCreate(onCredChange), watcher.onDidChange(onCredChange));
   }
 
-  // Immediate fetch on activation
-  void performRefresh();
+  await migrateLegacyToken();
 
-  context.subscriptions.push(statusBar, scheduler);
+  scheduler.start(config.refreshIntervalMinutes);
+  void scheduler.trigger();
 }
+
+export function deactivate(): void {
+  // Everything is disposed through context.subscriptions.
+}
+
+function createStatusBar(config: ExtensionConfig): ClaudeUsageStatusBar {
+  return new ClaudeUsageStatusBar(config, () => scheduler.scheduleRetry(COOLDOWN_END_REFRESH_MS));
+}
+
+async function migrateLegacyToken(): Promise<void> {
+  try {
+    if (await migrateManualTokenSetting(context.secrets)) {
+      void vscode.window.showInformationMessage(
+        "Claude Meter: Your manual token was moved from settings.json to VS Code's secure storage."
+      );
+    }
+  } catch (err) {
+    console.error("Claude Meter: token migration failed", err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+function render(config: ExtensionConfig = getConfig()): void {
+  const history = historyStore.get();
+  if (lastError) {
+    statusBar.showError(lastError);
+  } else if (!lastState) {
+    statusBar.showLoading();
+  } else {
+    switch (lastState.kind) {
+      case "oauth":                  statusBar.showUsage(lastState.data, config, history.recent); break;
+      case "admin":                  statusBar.showAdminUsage(lastState.data); break;
+      case "enterprise":             statusBar.showEnterpriseUsage(lastState.data, config); break;
+      case "enterprise-unavailable": statusBar.showEnterpriseUnavailable(); break;
+    }
+  }
+  DetailPanel.updateIfOpen(lastState, history, config);
+}
+
+function succeed(state: AnySnapshot, config: ExtensionConfig): void {
+  lastState = state;
+  lastError = null;
+  lastNotifiedErrorKind = null;
+  render(config);
+}
+
+function fail(error: ExtensionError): void {
+  lastError = error;
+  statusBar.showError(error);
+  if (lastNotifiedErrorKind !== error.kind) {
+    lastNotifiedErrorKind = error.kind;
+    // Not awaited: the promise only settles when the user dismisses the notification.
+    void errorHandler.handleError(error);
+  }
+}
+
+/** Report an API error and schedule a retry where one makes sense. */
+function failWithRetry(error: ExtensionError, tokenSource: TokenSource): void {
+  fail(error);
+  if (error.kind === "token-expired" && tokenSource === "auto-claude-code") {
+    // Claude Code may refresh the token in the background
+    scheduler.scheduleRetry(TOKEN_REFRESH_RETRY_MS);
+  } else if (error.kind === "rate-limited") {
+    const delayMs = error.retryAfter ? error.retryAfter.getTime() - Date.now() : NaN;
+    scheduler.scheduleRetry(Number.isFinite(delayMs) ? Math.max(delayMs, MIN_RATE_LIMIT_BACKOFF_MS) : NaN);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh
+// ---------------------------------------------------------------------------
 
 async function performRefresh(): Promise<void> {
   const config = getConfig();
-  statusBar.showLoading();
 
-  // 1. Resolve token
-  const tokenResult = await resolveToken(config.manualToken);
-  if ("kind" in tokenResult) {
-    statusBar.showError(tokenResult);
-    if (lastErrorKind !== tokenResult.kind) {
-      lastErrorKind = tokenResult.kind;
-      await errorHandler.handleError(tokenResult);
-    }
+  const token = await resolveToken(context.secrets);
+  if (isExtensionError(token)) {
+    fail(token);
     return;
   }
 
-  lastErrorKind = null;
+  if (token.source === "auto-claude-code" && isTokenExpired(token)) {
+    // Don't spend a request on a token we know is expired; wait for Claude Code to renew it.
+    failWithRetry(
+      { kind: "token-expired", message: "Your Claude Code token has expired." },
+      token.source
+    );
+    return;
+  }
 
-  // 2. Branch by token type
-  if (tokenResult.tokenType === "admin-key") {
-    await performAdminRefresh(tokenResult.token);
-  } else if (tokenResult.tokenType === "oauth") {
-    await performOauthRefresh(tokenResult.token, config, tokenResult.source, tokenResult.orgUuid);
-  } else {
-    // Regular API key — no usage endpoint available
-    statusBar.showError({
-      kind: "api-error",
-      message: "Regular API keys (sk-ant-...) cannot access usage data. Use an OAuth token (via Claude Code) or an admin key (sk-ant-admin-...).",
-    });
+  switch (token.tokenType) {
+    case "admin-key":
+      await performAdminRefresh(token.token, config);
+      break;
+    case "oauth":
+      await performOauthRefresh(token.token, token.source, config, token.orgUuid);
+      break;
+    case "api-key":
+      fail({
+        kind: "api-error",
+        message: "Regular API keys (sk-ant-...) cannot access usage data. Use an OAuth token (via Claude Code) or an admin key (sk-ant-admin-...).",
+      });
+      break;
   }
 }
 
 async function performOauthRefresh(
   token: string,
-  config: ReturnType<typeof getConfig>,
-  tokenSource: "auto-claude-code" | "manual-setting",
-  orgUuid?: string
+  tokenSource: TokenSource,
+  config: ExtensionConfig,
+  orgUuid: string | undefined
 ): Promise<void> {
   const apiResult = await fetchUsage(token);
   if (isExtensionError(apiResult)) {
-    statusBar.showError(apiResult);
-    if (lastErrorKind !== apiResult.kind) {
-      lastErrorKind = apiResult.kind;
-      await errorHandler.handleError(apiResult);
-    }
-    // If the auto-detected token is expired, retry in 30 s — Claude Code may refresh it
-    if (apiResult.kind === "token-expired" && tokenSource === "auto-claude-code") {
-      scheduler.scheduleRetry(30_000);
-    }
-    // If rate-limited, back off using the retry-after hint (or 60 s default)
-    if (apiResult.kind === "rate-limited") {
-      const delayMs = apiResult.retryAfter
-        ? Math.max(0, apiResult.retryAfter.getTime() - Date.now())
-        : 60_000;
-      scheduler.scheduleRetry(Math.max(delayMs, 10_000));
-    }
+    failWithRetry(apiResult, tokenSource);
     return;
   }
 
-  // Enterprise accounts don't have five_hour / seven_day windows — detect and try enterprise path
+  // Enterprise accounts don't have five_hour / seven_day windows — try the enterprise path
   if (!apiResult.five_hour && !apiResult.seven_day) {
     await performEnterpriseRefresh(token, orgUuid, config);
     return;
   }
 
-  lastAdminSnapshot = null;
-  lastEnterpriseSnapshot = null;
-  lastSnapshot = normalizeResponse(apiResult);
+  const snapshot = normalizeResponse(apiResult);
+  const pctOf = (w: UsageWindow | null) => (w ? Math.round(w.utilization * 100) : null);
+  await historyStore.record("oauth", pctOf(snapshot.fiveHour), pctOf(snapshot.sevenDay), snapshot.fetchedAt);
 
-  const dailyPct = lastSnapshot.fiveHour ? Math.round(lastSnapshot.fiveHour.utilization * 100) : null;
-  const weeklyPct = lastSnapshot.sevenDay ? Math.round(lastSnapshot.sevenDay.utilization * 100) : null;
-  appendHistory([Date.now(), dailyPct, weeklyPct]);
-  updateDaily(dailyPct, weeklyPct);
+  succeed({ kind: "oauth", data: snapshot }, config);
 
-  const history = { recent: getHistory(), daily: getDaily() };
-  statusBar.showUsage(lastSnapshot, config, history.recent);
-
-  if (lastSnapshot.fiveHour) {
-    errorHandler.notifyIfHighUsage(
-      lastSnapshot.fiveHour.utilization,
-      "five_hour",
-      "Daily",
-      config.notifyAtThreshold
-    );
-    errorHandler.trackExhaustion(
-      lastSnapshot.fiveHour.utilization,
-      "five_hour",
-      "Daily",
-      config.notifyOnReset
-    );
+  const windows: [UsageWindow | null, string, string][] = [
+    [snapshot.fiveHour, "five_hour", "Daily"],
+    [snapshot.sevenDay, "seven_day", "Weekly"],
+  ];
+  for (const [w, key, label] of windows) {
+    if (!w) { continue; }
+    errorHandler.notifyIfHighUsage(w.utilization, key, label, config.notifyAtThreshold);
+    errorHandler.trackExhaustion(w.utilization, key, label, config.notifyOnReset);
   }
-  if (lastSnapshot.sevenDay) {
-    errorHandler.notifyIfHighUsage(
-      lastSnapshot.sevenDay.utilization,
-      "seven_day",
-      "Weekly",
-      config.notifyAtThreshold
-    );
-    errorHandler.trackExhaustion(
-      lastSnapshot.sevenDay.utilization,
-      "seven_day",
-      "Weekly",
-      config.notifyOnReset
-    );
-  }
-
-  DetailPanel.updateIfOpen({ kind: "oauth", data: lastSnapshot }, history, config);
 }
 
 async function performEnterpriseRefresh(
   token: string,
   orgUuid: string | undefined,
-  config: ReturnType<typeof getConfig>
+  config: ExtensionConfig
 ): Promise<void> {
+  const unavailable = () => succeed({ kind: "enterprise-unavailable" }, config);
+
   if (!orgUuid) {
-    lastSnapshot = null;
-    lastEnterpriseSnapshot = null;
-    statusBar.showEnterpriseUnavailable();
-    DetailPanel.updateIfOpen({ kind: "enterprise-unavailable" });
+    unavailable();
     return;
   }
 
   // Resolve account UUID: manual config first, then auto-detect from profile endpoints
-  let accountUuid = config.accountUuid.trim();
+  const accountUuid = config.accountUuid.trim() || (await fetchAccountUuid(token));
   if (!accountUuid) {
-    accountUuid = (await fetchAccountUuid(token)) ?? "";
-  }
-
-  if (!accountUuid) {
-    lastSnapshot = null;
-    lastEnterpriseSnapshot = null;
-    statusBar.showEnterpriseUnavailable();
-    DetailPanel.updateIfOpen({ kind: "enterprise-unavailable" });
+    unavailable();
     return;
   }
 
   const result = await fetchEnterpriseSpend(token, orgUuid, accountUuid);
-  if (isEnterpriseError(result)) {
-    lastSnapshot = null;
-    lastEnterpriseSnapshot = null;
-    statusBar.showEnterpriseUnavailable();
-    DetailPanel.updateIfOpen({ kind: "enterprise-unavailable" });
+  if (isExtensionError(result)) {
+    unavailable();
     return;
   }
 
-  lastSnapshot = null;
-  lastAdminSnapshot = null;
-  lastEnterpriseSnapshot = result;
-
-  statusBar.showEnterpriseUsage(result, config);
-  DetailPanel.updateIfOpen({ kind: "enterprise", data: result }, undefined, config);
+  succeed({ kind: "enterprise", data: result }, config);
 }
 
-async function performAdminRefresh(adminKey: string): Promise<void> {
+async function performAdminRefresh(adminKey: string, config: ExtensionConfig): Promise<void> {
   const result = await fetchAdminUsage(adminKey);
-  if (isAdminError(result)) {
-    statusBar.showError(result);
-    if (lastErrorKind !== result.kind) {
-      lastErrorKind = result.kind;
-      await errorHandler.handleError(result);
-    }
+  if (isExtensionError(result)) {
+    failWithRetry(result, "manual-setting");
     return;
   }
 
-  lastSnapshot = null;
-  lastAdminSnapshot = result;
-
-  const todayK = lastAdminSnapshot.today
-    ? Math.round((lastAdminSnapshot.today.inputTokens + lastAdminSnapshot.today.outputTokens) / 1000)
+  const todayK = result.today
+    ? Math.round((result.today.inputTokens + result.today.outputTokens) / 1000)
     : null;
-  appendHistory([Date.now(), todayK, null]);
-  updateDaily(todayK, null);
+  await historyStore.record("admin", todayK, null, result.fetchedAt);
 
-  statusBar.showAdminUsage(lastAdminSnapshot);
-
-  const adminHistory = { recent: getHistory(), daily: getDaily() };
-  DetailPanel.updateIfOpen({ kind: "admin", data: lastAdminSnapshot }, adminHistory, getConfig());
-}
-
-export function deactivate(): void {
-  scheduler?.dispose();
-  statusBar?.dispose();
+  succeed({ kind: "admin", data: result }, config);
 }

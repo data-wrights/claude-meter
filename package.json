@@ -9,6 +9,14 @@
   },
   "icon": "ClaudeMeter.png",
   "license": "MIT",
+  "keywords": [
+    "claude",
+    "anthropic",
+    "claude code",
+    "usage",
+    "rate limit",
+    "status bar"
+  ],
   "categories": [
     "Other"
   ],
@@ -16,6 +24,10 @@
     "type": "git",
     "url": "https://github.com/data-wrights/claude-meter"
   },
+  "bugs": {
+    "url": "https://github.com/data-wrights/claude-meter/issues"
+  },
+  "homepage": "https://github.com/data-wrights/claude-meter#readme",
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -36,7 +48,7 @@
       },
       {
         "command": "claudeMeter.clearToken",
-        "title": "Claude Meter: Clear Cached Token"
+        "title": "Claude Meter: Clear Saved Token"
       }
     ],
     "configuration": {
@@ -52,7 +64,9 @@
         "claudeMeter.manualToken": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Override the auto-detected OAuth token. Leave empty to auto-read from `~/.claude/.credentials.json`. Accepts an OAuth bearer token from Claude Code."
+          "scope": "application",
+          "markdownDescription": "**Deprecated.** Use the **Claude Meter: Enter Token** command instead, which stores the token in VS Code secure storage. A value entered here is moved to secure storage automatically and this setting is cleared.",
+          "markdownDeprecationMessage": "Use the **Claude Meter: Enter Token** command instead. Tokens are now kept in VS Code secure storage; any value here is moved there automatically."
         },
         "claudeMeter.accountUuid": {
           "type": "string",
@@ -91,8 +105,8 @@
           "type": "number",
           "default": 0.9,
           "minimum": 0.1,
-          "maximum": 1.0,
-          "description": "Show a warning notification when any usage window reaches this fraction (0.0–1.0). Set to 1.0 to disable."
+          "maximum": 1,
+          "description": "Show a warning notification when any usage window reaches this fraction (0.1–1.0). Set to 1.0 to disable."
         },
         "claudeMeter.notifyOnReset": {
           "type": "boolean",
@@ -105,12 +119,17 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src",
+    "test": "npm run compile && node --test out/test/*.test.js",
+    "package": "vsce package"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "@types/vscode": "^1.94.0",
-    "@vscode/vsce": "^3.0.0",
-    "typescript": "^5.6.0"
+    "@types/node": "^20.19.43",
+    "@types/vscode": "~1.94.0",
+    "@vscode/vsce": "^3.9.2",
+    "eslint": "^9.39.5",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.73.0"
   }
 }

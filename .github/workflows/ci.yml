@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run lint
+      - run: node --test out/test/*.test.js
+
+      - name: Package extension
+        run: |
+          version=$(node -p "require('./package.json').version")
+          vsix="claude-meter-${version}-${GITHUB_SHA::7}.vsix"
+          npx @vscode/vsce ls
+          npx @vscode/vsce package --out "$vsix"
+          echo "VSIX=$vsix" >> "$GITHUB_ENV"
+
+      - name: Upload VSIX
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.VSIX }}
+          path: ${{ env.VSIX }}
+          if-no-files-found: error
+          retention-days: 30

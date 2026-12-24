@@ -1,0 +1,79 @@
+name: Release
+
+# Push a tag that matches package.json, e.g. `git tag v1.4.0 && git push origin v1.4.0`.
+# Builds and tests, attaches the .vsix to a GitHub release, and publishes to the
+# VS Code Marketplace if the VSCE_PAT repository secret is set.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run lint
+      - run: node --test out/test/*.test.js
+
+      - name: Check tag matches package.json version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+          echo "VSIX=claude-meter-${version}.vsix" >> "$GITHUB_ENV"
+
+      - name: Package extension
+        run: npx @vscode/vsce package --out "$VSIX"
+
+      - name: Upload VSIX
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.VSIX }}
+          path: ${{ env.VSIX }}
+          if-no-files-found: error
+
+      # If a release for this tag already exists (e.g. drafted by hand with notes),
+      # attach the .vsix to it; otherwise create one with generated notes.
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$VSIX" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$VSIX" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi
+
+      - name: Check for Marketplace token
+        id: pat
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -n "$VSCE_PAT" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::VSCE_PAT is not set; skipping Marketplace publish. Upload the .vsix from the release manually."
+          fi
+
+      - name: Publish to VS Code Marketplace
+        if: steps.pat.outputs.present == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx @vscode/vsce publish --packagePath "$VSIX"
