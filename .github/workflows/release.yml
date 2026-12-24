@@ -1,15 +1,20 @@
 name: Release
 
 # Push a tag that matches package.json, e.g. `git tag v1.4.0 && git push origin v1.4.0`.
-# Builds and tests, attaches the .vsix to a GitHub release, and publishes to the
-# VS Code Marketplace if the VSCE_PAT repository secret is set.
+# Builds and tests, attaches the .vsix to a GitHub release, then publishes it to the
+# VS Code Marketplace.
+#
+# Marketplace publishing signs in to Microsoft Entra ID with GitHub OIDC (no stored token):
+# the "claude-meter-publisher" app registration has a federated credential for the
+# "marketplace" environment (restricted to v* tags) and is a Contributor on the
+# DataWrights publisher. Its IDs are the AZURE_CLIENT_ID / AZURE_TENANT_ID repo variables.
 
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,6 +23,10 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      vsix: ${{ steps.version.outputs.vsix }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -30,6 +39,7 @@ jobs:
       - run: node --test out/test/*.test.js
 
       - name: Check tag matches package.json version
+        id: version
         run: |
           version=$(node -p "require('./package.json').version")
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -37,6 +47,7 @@ jobs:
             exit 1
           fi
           echo "VSIX=claude-meter-${version}.vsix" >> "$GITHUB_ENV"
+          echo "vsix=claude-meter-${version}.vsix" >> "$GITHUB_OUTPUT"
 
       - name: Package extension
         run: npx @vscode/vsce package --out "$VSIX"
@@ -48,7 +59,7 @@ jobs:
           path: ${{ env.VSIX }}
           if-no-files-found: error
 
-      # If a release for this tag already exists (e.g. drafted by hand with notes),
+      # If a release for this tag already exists (e.g. created by hand with notes),
       # attach the .vsix to it; otherwise create one with generated notes.
       - name: Create or update GitHub release
         env:
@@ -60,20 +71,31 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "$VSIX" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
           fi
 
-      - name: Check for Marketplace token
-        id: pat
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          if [ -n "$VSCE_PAT" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::VSCE_PAT is not set; skipping Marketplace publish. Upload the .vsix from the release manually."
-          fi
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.release.outputs.vsix }}
+
+      - name: Sign in to Microsoft Entra ID
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
 
       - name: Publish to VS Code Marketplace
-        if: steps.pat.outputs.present == 'true'
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx @vscode/vsce publish --packagePath "$VSIX"
+        run: npx @vscode/vsce publish --azure-credential --packagePath "${{ needs.release.outputs.vsix }}"

@@ -14,7 +14,7 @@ A VS Code extension that displays Claude subscription usage (daily/weekly percen
 - **Lint**: `npm run lint` (ESLint flat config in `eslint.config.mjs`, type-aware)
 - **Test**: `npm test` (compiles, then runs `node --test out/test/*.test.js`)
 - **CI**: `.github/workflows/ci.yml` — compile, lint, test, package `.vsix` (uploaded as an artifact) on push/PR
-- **Release**: `.github/workflows/release.yml` — on `v*` tag push: GitHub release + Marketplace publish
+- **Release**: `.github/workflows/release.yml` — on `v*` tag push: GitHub release + Marketplace publish (Entra ID via OIDC)
 - **No runtime dependencies** — only VS Code API and Node built-ins
 
 ## Architecture
@@ -157,8 +157,14 @@ When asked to do a release, follow these steps in order:
 
 The tag triggers `.github/workflows/release.yml`, which builds, lints, tests, checks that the tag
 matches `package.json`, packages the `.vsix`, attaches it to the GitHub release (creating one with
-generated notes if none exists), and publishes to the Marketplace when the `VSCE_PAT` secret is set.
+generated notes if none exists), and then publishes to the Marketplace.
 If a draft release was used, publish it afterwards (`gh release edit vX.Y.Z --draft=false`).
+
+Marketplace publishing uses Microsoft Entra ID via GitHub OIDC — no PAT to expire. The
+`claude-meter-publisher` app registration (repo variables `AZURE_CLIENT_ID` / `AZURE_TENANT_ID`)
+has a federated credential for the `marketplace` GitHub environment, which only `v*` tags can use,
+and is a Contributor on the DataWrights publisher. To publish by hand: `az login`, then
+`npx @vscode/vsce publish --azure-credential --packagePath claude-meter-X.Y.Z.vsix`.
 
 Every CI run on `main`/PRs also uploads a test `.vsix` as a workflow artifact (kept 30 days).
 
