@@ -1,92 +1,35 @@
 import * as vscode from "vscode";
-import { UsageSnapshot, AdminSnapshot, EnterpriseSnapshot, ExtensionError, ExtensionConfig, HistoryTuple } from "./types";
-import { formatTokens } from "./adminApi";
+import {
+  UsageSnapshot, AdminSnapshot, EnterpriseSnapshot, ExtensionError, ExtensionConfig, HistoryTuple, UsageWindow,
+} from "./types";
+import {
+  buildProgressBar, calcBurnRate, formatClockTime, formatExhaustion, formatTimeRemaining, formatTokens,
+  parseResetAt, severityOf, Severity, trendInfo,
+} from "./usageMath";
 
-export function parseResetAt(resetsAt: string): string {
-  const d = new Date(resetsAt);
-  return isNaN(d.getTime()) ? "Unknown" : d.toLocaleString();
+const ICONS: Record<Severity, string> = {
+  normal: "$(pulse)",
+  high: "$(alert)",
+  exhausted: "$(warning)",
+};
+
+function foregroundFor(severity: Severity): vscode.ThemeColor | undefined {
+  if (severity === "exhausted") { return new vscode.ThemeColor("statusBarItem.errorForeground"); }
+  if (severity === "high") { return new vscode.ThemeColor("statusBarItem.warningForeground"); }
+  return undefined;
 }
 
-// Returns a compact human-readable time until reset: "45m", "3h", "5d"
-export function formatTimeRemaining(resetsAt: string): string {
-  const diffMs = new Date(resetsAt).getTime() - Date.now();
-  if (diffMs <= 0) return "now";
-  const mins  = Math.floor(diffMs / 60_000);
-  const hours = Math.floor(diffMs / 3_600_000);
-  const days  = Math.floor(diffMs / 86_400_000);
-  if (mins  < 60)  return `${mins}m`;
-  if (hours < 24)  return `${hours}h`;
-  return `${days}d`;
+function backgroundFor(severity: Severity): vscode.ThemeColor | undefined {
+  return severity === "exhausted" ? new vscode.ThemeColor("statusBarItem.errorBackground") : undefined;
 }
 
-// Returns trend arrow (↑/↓/→) and signed delta vs ~1 hour ago, or empty string if no history
-function trendInfo(
-  history: HistoryTuple[],
-  slotIndex: 1 | 2,
-  currentPct: number
-): { arrow: string; delta: number | null } {
-  const oneHourAgo = Date.now() - 60 * 60 * 1000;
-  let past: HistoryTuple | undefined;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (history[i][0] <= oneHourAgo) { past = history[i]; break; }
-  }
-  if (!past || past[slotIndex] === null) { return { arrow: "", delta: null }; }
-  const delta = Math.round(currentPct - (past[slotIndex] as number));
-  const arrow = delta > 2 ? "↑" : delta < -2 ? "↓" : "→";
-  return { arrow, delta };
+function updatedFooter(fetchedAt: Date): string {
+  return `---\n_Updated at ${formatClockTime(fetchedAt)} · Click for details_`;
 }
 
-export interface BurnRateInfo {
-  ratePctPerHour: number;
-  hoursToExhaustion: number | null;
-  onPaceToExceed: boolean;
-}
-
-/**
- * Calculate consumption rate from the last ~2 hours of history snapshots.
- * Returns null if insufficient data (need ≥2 points spanning ≥10 min).
- */
-export function calcBurnRate(
-  history: HistoryTuple[],
-  slotIndex: 1 | 2,
-  currentPct: number,
-  resetsAt: string | undefined
-): BurnRateInfo | null {
-  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
-  let oldest: HistoryTuple | undefined;
-  for (let i = 0; i < history.length; i++) {
-    if (history[i][0] >= twoHoursAgo && history[i][slotIndex] !== null) {
-      oldest = history[i];
-      break;
-    }
-  }
-  if (!oldest || oldest[slotIndex] === null) { return null; }
-
-  const hoursDelta = (Date.now() - oldest[0]) / 3_600_000;
-  if (hoursDelta < 10 / 60) { return null; } // need at least ~10 min span
-
-  const pastPct = oldest[slotIndex] as number;
-  const ratePctPerHour = (currentPct - pastPct) / hoursDelta;
-  if (ratePctPerHour <= 0) { return null; }
-
-  const remaining = 100 - currentPct;
-  const hoursToExhaustion = remaining > 0 ? remaining / ratePctPerHour : null;
-
-  let onPaceToExceed = false;
-  if (hoursToExhaustion !== null && resetsAt) {
-    const hoursToReset = (new Date(resetsAt).getTime() - Date.now()) / 3_600_000;
-    onPaceToExceed = hoursToReset > 0 && hoursToExhaustion < hoursToReset;
-  }
-
-  return { ratePctPerHour, hoursToExhaustion, onPaceToExceed };
-}
-
-function buildProgressBar(utilization: number): string {
-  const width = 10;
-  const clamped = Math.min(utilization, 1.0);
-  const filled = Math.round(clamped * width);
-  const empty = width - filled;
-  return `${"█".repeat(filled)}${"░".repeat(empty)}`;
+/** Tooltip markdown with codicon support. No command links are used, so it is not trusted. */
+function newTooltip(): vscode.MarkdownString {
+  return new vscode.MarkdownString("", true);
 }
 
 export class ClaudeUsageStatusBar {
@@ -94,16 +37,14 @@ export class ClaudeUsageStatusBar {
   private cooldownTimer: ReturnType<typeof setInterval> | null = null;
   private cooldownResetAt: string | null = null;
 
-  constructor(config: ExtensionConfig) {
+  /** `onCooldownEnd` fires when an exhausted window's countdown reaches zero. */
+  constructor(config: ExtensionConfig, private readonly onCooldownEnd: () => void) {
     const alignment =
       config.statusBarPosition === "left"
         ? vscode.StatusBarAlignment.Left
         : vscode.StatusBarAlignment.Right;
 
-    this.item = vscode.window.createStatusBarItem(
-      alignment,
-      config.statusBarPriority
-    );
+    this.item = vscode.window.createStatusBarItem("claudeMeter.usage", alignment, config.statusBarPriority);
     this.item.command = "claudeMeter.showDetails";
     this.item.name = "Claude Meter";
     this.item.show();
@@ -118,63 +59,49 @@ export class ClaudeUsageStatusBar {
     const remaining = config.displayMode === "remaining";
     const displayPct = (pct: number) => remaining ? Math.max(0, 100 - pct) : pct;
 
-    const isOverLimit = (fivePct ?? 0) >= 100 || (sevenPct ?? 0) >= 100;
-    const isHighUsage = (fivePct ?? 0) >= 80 || (sevenPct ?? 0) >= 80;
+    const severity = severityOf(Math.max(fivePct ?? 0, sevenPct ?? 0));
+    const isOverLimit = severity === "exhausted";
 
-    // Cooldown: when at 100%, show live countdown instead of normal text
+    // Cooldown: when at 100%, show a live countdown instead of the normal text
     if (isOverLimit) {
       // Pick the earliest reset time among exhausted windows
-      const candidates: string[] = [];
-      if ((fivePct ?? 0) >= 100 && fiveH) { candidates.push(fiveH.resets_at); }
-      if ((sevenPct ?? 0) >= 100 && sevenD) { candidates.push(sevenD.resets_at); }
-      const earliest = candidates.sort()[0];
-      if (earliest) {
-        this.startCooldown(earliest);
+      const candidates: number[] = [];
+      if ((fivePct ?? 0) >= 100 && fiveH) { candidates.push(new Date(fiveH.resets_at).getTime()); }
+      if ((sevenPct ?? 0) >= 100 && sevenD) { candidates.push(new Date(sevenD.resets_at).getTime()); }
+      const earliest = candidates.filter((t) => !isNaN(t)).sort((a, b) => a - b)[0];
+      if (earliest !== undefined) {
+        this.startCooldown(new Date(earliest).toISOString());
       }
     } else {
       this.stopCooldown();
     }
 
-    const icon = isOverLimit
-      ? "$(warning)"
-      : isHighUsage
-      ? "$(alert)"
-      : "$(pulse)";
-
-    // Trend arrows — only ↑/↓ shown in status bar (→ omitted to keep it compact)
-    const dailyArrow  = fivePct  !== null ? trendInfo(history, 1, fivePct).arrow  : "";
-    const weeklyArrow = sevenPct !== null ? trendInfo(history, 2, sevenPct).arrow : "";
-    const compactArrow = (a: string) => (a === "→" ? "" : a);
-
-    // In cooldown mode, the timer keeps the text updated between refreshes.
-    // On each refresh we still set the text so it's immediately correct.
     if (isOverLimit && this.cooldownResetAt) {
-      this.updateCooldownText();
+      // The cooldown timer keeps the text updated between refreshes
+      this.updateCooldownText(false);
     } else {
+      // Trend arrows — only ↑/↓ shown in the status bar (→ omitted to keep it compact)
+      const arrow = (slot: 1 | 2, pct: number) => {
+        const a = trendInfo(history, slot, pct).arrow;
+        return a === "→" ? "" : a;
+      };
       const parts: string[] = [];
       if (fivePct !== null && fiveH) {
-        parts.push(`Daily:${displayPct(fivePct)}%${compactArrow(dailyArrow)}·${formatTimeRemaining(fiveH.resets_at)}`);
+        parts.push(`Daily:${displayPct(fivePct)}%${arrow(1, fivePct)}·${formatTimeRemaining(fiveH.resets_at)}`);
       }
       if (sevenPct !== null && sevenD) {
-        parts.push(`Weekly:${displayPct(sevenPct)}%${compactArrow(weeklyArrow)}·${formatTimeRemaining(sevenD.resets_at)}`);
+        parts.push(`Weekly:${displayPct(sevenPct)}%${arrow(2, sevenPct)}·${formatTimeRemaining(sevenD.resets_at)}`);
       }
-      this.item.text = `${icon} ${parts.join("  ")}`;
+      this.item.text = `${ICONS[severity]} ${parts.join("  ")}`;
     }
 
-    // Shift to warning/error colors as usage rises; default (white) for normal state
-    this.item.color = isOverLimit
-      ? new vscode.ThemeColor("statusBarItem.errorForeground")
-      : isHighUsage
-      ? new vscode.ThemeColor("statusBarItem.warningForeground")
-      : undefined;
-
+    this.item.color = foregroundFor(severity);
+    this.item.backgroundColor = backgroundFor(severity);
     this.item.tooltip = this.buildTooltip(snapshot, config, history);
-    this.item.backgroundColor = isOverLimit
-      ? new vscode.ThemeColor("statusBarItem.errorBackground")
-      : undefined;
   }
 
   showAdminUsage(snapshot: AdminSnapshot): void {
+    this.stopCooldown();
     const todayTok = snapshot.today
       ? formatTokens(snapshot.today.inputTokens + snapshot.today.outputTokens)
       : "—";
@@ -183,14 +110,9 @@ export class ClaudeUsageStatusBar {
     this.item.text = `$(pulse) Today:${todayTok}  Week:${weekTok}`;
     this.item.color = undefined;
     this.item.backgroundColor = undefined;
-    this.item.tooltip = this.buildAdminTooltip(snapshot);
-  }
 
-  private buildAdminTooltip(snapshot: AdminSnapshot): vscode.MarkdownString {
-    const md = new vscode.MarkdownString("", true);
-    md.isTrusted = true;
-    md.appendMarkdown("**Claude Meter (Enterprise)**\n\n");
-
+    const md = newTooltip();
+    md.appendMarkdown("**Claude Meter (Admin API)**\n\n");
     const fmtBucket = (label: string, b: { inputTokens: number; outputTokens: number } | null) => {
       if (!b) { return; }
       md.appendMarkdown(
@@ -198,48 +120,37 @@ export class ClaudeUsageStatusBar {
         `In: ${formatTokens(b.inputTokens)} · Out: ${formatTokens(b.outputTokens)}\n\n`
       );
     };
-
-    fmtBucket("Today", snapshot.today);
+    fmtBucket("Today (UTC)", snapshot.today);
     fmtBucket("Past 7 Days", snapshot.week);
-
-    const ago = Math.round((Date.now() - snapshot.fetchedAt.getTime()) / 1000);
-    md.appendMarkdown(`---\n_Updated ${ago}s ago · Click for details_`);
-    return md;
+    md.appendMarkdown(updatedFooter(snapshot.fetchedAt));
+    this.item.tooltip = md;
   }
 
   showEnterpriseUsage(snapshot: EnterpriseSnapshot, config: ExtensionConfig): void {
+    this.stopCooldown();
     const pct = snapshot.monthlyLimit > 0
       ? Math.round((snapshot.usageCredits / snapshot.monthlyLimit) * 100)
       : 0;
     const remaining = config.displayMode === "remaining";
     const shownPct = remaining ? Math.max(0, 100 - pct) : pct;
     const label = remaining ? "remaining" : "used";
-    const isOverLimit = pct >= 100;
-    const isHighUsage = pct >= 80;
-
-    const icon = isOverLimit ? "$(warning)" : isHighUsage ? "$(alert)" : "$(pulse)";
+    const severity = severityOf(pct);
     const spent = snapshot.usageCredits.toFixed(2);
     const limit = snapshot.monthlyLimit.toFixed(0);
 
-    this.item.text = `${icon} $${spent}/$${limit} (${shownPct}%)`;
-    this.item.color = isOverLimit
-      ? new vscode.ThemeColor("statusBarItem.errorForeground")
-      : isHighUsage
-      ? new vscode.ThemeColor("statusBarItem.warningForeground")
-      : undefined;
-    this.item.backgroundColor = isOverLimit
-      ? new vscode.ThemeColor("statusBarItem.errorBackground")
-      : undefined;
+    this.item.text = `${ICONS[severity]} $${spent}/$${limit} (${shownPct}%)`;
+    this.item.color = foregroundFor(severity);
+    this.item.backgroundColor = backgroundFor(severity);
 
-    const md = new vscode.MarkdownString("", true);
+    const md = newTooltip();
     md.appendMarkdown("**Claude Meter (Enterprise)**\n\n");
     md.appendMarkdown(`**Spend**: $${spent} of $${limit} (${shownPct}% ${label})\n\n`);
-    const ago = Math.round((Date.now() - snapshot.fetchedAt.getTime()) / 1000);
-    md.appendMarkdown(`---\n_Updated ${ago}s ago · Click for details_`);
+    md.appendMarkdown(updatedFooter(snapshot.fetchedAt));
     this.item.tooltip = md;
   }
 
   showEnterpriseUnavailable(): void {
+    this.stopCooldown();
     this.item.text = "$(pulse) Claude: Enterprise";
     this.item.color = undefined;
     this.item.backgroundColor = undefined;
@@ -255,6 +166,7 @@ export class ClaudeUsageStatusBar {
   }
 
   showError(error: ExtensionError): void {
+    this.stopCooldown();
     const messages: Record<ExtensionError["kind"], string> = {
       "no-token": "$(key) Claude: No token",
       "token-expired": "$(warning) Claude: Auth expired",
@@ -268,8 +180,8 @@ export class ClaudeUsageStatusBar {
     this.item.backgroundColor = undefined;
 
     if (error.kind === "token-expired") {
-      const md = new vscode.MarkdownString("", true);
-      md.appendMarkdown(`${error.message}\n\n`);
+      const md = newTooltip();
+      md.appendText(`${error.message}\n\n`);
       md.appendMarkdown("_Will auto-refresh once Claude Code renews your credentials._");
       this.item.tooltip = md;
     } else {
@@ -282,74 +194,55 @@ export class ClaudeUsageStatusBar {
     config: ExtensionConfig,
     history: HistoryTuple[]
   ): vscode.MarkdownString {
-    const md = new vscode.MarkdownString("", true);
-    md.isTrusted = true;
-    md.supportHtml = true;
+    const md = newTooltip();
     md.appendMarkdown("**Claude Meter**\n\n");
 
     const isRemaining = config.displayMode === "remaining";
     const modeLabel = isRemaining ? "remaining" : "used";
 
-    const fmt = (
-      w: { utilization: number; resets_at: string } | null,
-      label: string,
-      slotIndex: 1 | 2
-    ) => {
-      if (!w) { return; }
+    const line = (w: UsageWindow, label: string, extra: string) => {
       const pct = Math.round(w.utilization * 100);
       const shownPct = isRemaining ? Math.max(0, 100 - pct) : pct;
-      const bar = buildProgressBar(w.utilization);
-      const reset = parseResetAt(w.resets_at);
-      const remaining = formatTimeRemaining(w.resets_at);
+      md.appendMarkdown(
+        `**${label}**: \`${buildProgressBar(w.utilization)}\` ${shownPct}% ${modeLabel}${extra}  \n` +
+        `Resets in **${formatTimeRemaining(w.resets_at)}** (${parseResetAt(w.resets_at)})\n\n`
+      );
+    };
+
+    const withTrend = (w: UsageWindow | null, label: string, slotIndex: 1 | 2) => {
+      if (!w) { return; }
+      const pct = Math.round(w.utilization * 100);
       const { arrow, delta } = trendInfo(history, slotIndex, pct);
       const displayDelta = delta !== null ? (isRemaining ? -delta : delta) : null;
       const trendStr = displayDelta !== null
         ? ` ${arrow} ${displayDelta >= 0 ? "+" : ""}${displayDelta}% vs 1h ago`
         : "";
+
       // Burn rate / pacing line
-      const burn = calcBurnRate(history, slotIndex, pct, w.resets_at);
       let burnStr = "";
+      const burn = calcBurnRate(history, slotIndex, pct, w.resets_at);
       if (burn && pct < 100) {
         const rateStr = `~${burn.ratePctPerHour.toFixed(1)}%/hr`;
         if (burn.hoursToExhaustion !== null) {
-          const exhaust = burn.hoursToExhaustion < 1
-            ? `${Math.round(burn.hoursToExhaustion * 60)}m`
-            : `${burn.hoursToExhaustion.toFixed(1)}h`;
-          burnStr = burn.onPaceToExceed
-            ? `  \n$(watch) ${rateStr} · Exhausted in ~${exhaust} (before reset)`
-            : `  \n$(watch) ${rateStr} · Exhausted in ~${exhaust}`;
+          const exhaust = formatExhaustion(burn.hoursToExhaustion, "short");
+          burnStr = `  \n$(watch) ${rateStr} · Exhausted in ~${exhaust}${burn.onPaceToExceed ? " (before reset)" : ""}`;
         } else {
           burnStr = `  \n$(watch) ${rateStr}`;
         }
       }
-
-      md.appendMarkdown(
-        `**${label}**: \`${bar}\` ${shownPct}% ${modeLabel}${trendStr}${burnStr}  \nResets in **${remaining}** (${reset})\n\n`
-      );
+      line(w, label, `${trendStr}${burnStr}`);
     };
 
-    fmt(snapshot.fiveHour, "Daily", 1);
-    fmt(snapshot.sevenDay, "Weekly", 2);
+    withTrend(snapshot.fiveHour, "Daily", 1);
+    withTrend(snapshot.sevenDay, "Weekly", 2);
 
     if (config.showModelBreakdown) {
       // Model breakdown windows don't have dedicated history slots — show without trend
-      const fmtNoTrend = (w: { utilization: number; resets_at: string } | null, label: string) => {
-        if (!w) { return; }
-        const pct = Math.round(w.utilization * 100);
-        const shownPct = isRemaining ? Math.max(0, 100 - pct) : pct;
-        const bar = buildProgressBar(w.utilization);
-        md.appendMarkdown(
-          `**${label}**: \`${bar}\` ${shownPct}% ${modeLabel}  \nResets in **${formatTimeRemaining(w.resets_at)}** (${parseResetAt(w.resets_at)})\n\n`
-        );
-      };
-      fmtNoTrend(snapshot.sevenDayOpus, "Weekly (Opus)");
-      fmtNoTrend(snapshot.sevenDaySonnet, "Weekly (Sonnet)");
+      if (snapshot.sevenDayOpus) { line(snapshot.sevenDayOpus, "Weekly (Opus)", ""); }
+      if (snapshot.sevenDaySonnet) { line(snapshot.sevenDaySonnet, "Weekly (Sonnet)", ""); }
     }
 
-    const fetchedAgo = Math.round(
-      (Date.now() - snapshot.fetchedAt.getTime()) / 1000
-    );
-    md.appendMarkdown(`---\n_Updated ${fetchedAgo}s ago · Click for details_`);
+    md.appendMarkdown(updatedFooter(snapshot.fetchedAt));
     return md;
   }
 
@@ -358,15 +251,21 @@ export class ClaudeUsageStatusBar {
     if (this.cooldownResetAt === resetsAt && this.cooldownTimer !== null) { return; }
     this.stopCooldown();
     this.cooldownResetAt = resetsAt;
-    this.cooldownTimer = setInterval(() => { this.updateCooldownText(); }, 60_000);
+    this.cooldownTimer = setInterval(() => { this.updateCooldownText(true); }, 60_000);
   }
 
-  private updateCooldownText(): void {
+  /**
+   * Only the timer tick fires `onCooldownEnd`. If fresh data already says "now"
+   * (the API can lag the reset), waiting for the next regular refresh avoids a
+   * tight refresh loop.
+   */
+  private updateCooldownText(fromTimer: boolean): void {
     if (!this.cooldownResetAt) { return; }
     const remaining = formatTimeRemaining(this.cooldownResetAt);
     if (remaining === "now") {
       this.item.text = "$(clock) Claude: Resetting...";
       this.stopCooldown();
+      if (fromTimer) { this.onCooldownEnd(); }
     } else {
       this.item.text = `$(clock) Claude: Resets in ${remaining}`;
     }

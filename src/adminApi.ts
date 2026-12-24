@@ -1,12 +1,18 @@
-import * as https from "https";
-import { AdminSnapshot, AdminUsageBucket, ExtensionError } from "./types";
+import { getJson } from "./http";
+import { AdminSnapshot, AdminUsageBucket, ExtensionError, isExtensionError } from "./types";
 
 const HOST = "api.anthropic.com";
 const ANTHROPIC_VERSION = "2023-06-01";
+/** Days covered by the "week" total, including today. */
+const WEEK_DAYS = 7;
 
 interface RawResult {
   uncached_input_tokens?: number;
   cache_read_input_tokens?: number;
+  cache_creation?: {
+    ephemeral_1h_input_tokens?: number;
+    ephemeral_5m_input_tokens?: number;
+  };
   output_tokens?: number;
   [key: string]: unknown;
 }
@@ -17,7 +23,7 @@ interface RawBucket {
   results: RawResult[];
 }
 
-interface RawUsageReport {
+export interface RawUsageReport {
   data: RawBucket[];
   has_more?: boolean;
 }
@@ -25,122 +31,67 @@ interface RawUsageReport {
 function sumBucket(bucket: RawBucket): AdminUsageBucket {
   let inputTokens = 0;
   let outputTokens = 0;
-  for (const r of bucket.results) {
-    inputTokens  += (r.uncached_input_tokens    ?? 0)
-                  + (r.cache_read_input_tokens  ?? 0);
-    outputTokens += (r.output_tokens ?? 0);
+  for (const r of bucket.results ?? []) {
+    inputTokens += (r.uncached_input_tokens ?? 0)
+                 + (r.cache_read_input_tokens ?? 0)
+                 + (r.cache_creation?.ephemeral_1h_input_tokens ?? 0)
+                 + (r.cache_creation?.ephemeral_5m_input_tokens ?? 0);
+    outputTokens += r.output_tokens ?? 0;
   }
   return {
-    startingAt:   bucket.starting_at,
-    endingAt:     bucket.ending_at,
+    startingAt: bucket.starting_at,
+    endingAt: bucket.ending_at,
     inputTokens,
     outputTokens,
   };
 }
 
-function isoWeekAgo(): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - 7);
+/** UTC midnight (WEEK_DAYS - 1) days before `now`, so the range holds exactly WEEK_DAYS daily buckets. */
+export function weekStartUtc(now: Date = new Date()): string {
+  const d = new Date(now);
+  d.setUTCDate(d.getUTCDate() - (WEEK_DAYS - 1));
   d.setUTCHours(0, 0, 0, 0);
   return d.toISOString();
 }
 
-function todayUtcMidnight(): string {
-  const d = new Date();
-  d.setUTCHours(0, 0, 0, 0);
-  return d.toISOString().slice(0, 10); // "YYYY-MM-DD" for comparison
-}
+/** Sum daily buckets into today + week totals. */
+export function aggregateBuckets(report: RawUsageReport, now: Date = new Date()): AdminSnapshot {
+  const todayPrefix = now.toISOString().slice(0, 10); // UTC "YYYY-MM-DD"
 
-async function callAdminApi(
-  adminKey: string,
-  startingAt: string
-): Promise<RawUsageReport | ExtensionError> {
-  return new Promise((resolve) => {
-    const qs = `starting_at=${encodeURIComponent(startingAt)}&bucket_width=1d`;
-    const options: https.RequestOptions = {
-      hostname: HOST,
-      path: `/v1/organizations/usage_report/messages?${qs}`,
-      method: "GET",
-      headers: {
-        "x-api-key": adminKey,
-        "anthropic-version": ANTHROPIC_VERSION,
-        "User-Agent": "vscode-claude-usage-monitor/1.0.0",
-      },
-      timeout: 15000,
-    };
+  let today: AdminUsageBucket | null = null;
+  const week: AdminUsageBucket = { startingAt: "", endingAt: "", inputTokens: 0, outputTokens: 0 };
 
-    const req = https.request(options, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => { body += chunk; });
-      res.on("end", () => {
-        const status = res.statusCode ?? 0;
-        if (status === 401 || status === 403) {
-          resolve({ kind: "token-expired", message: "Admin API key rejected (401/403). Ensure you are using an sk-ant-admin-... key.", httpStatus: status });
-          return;
-        }
-        if (status === 429) {
-          resolve({ kind: "rate-limited", message: "Admin API rate limited.", httpStatus: status });
-          return;
-        }
-        if (status < 200 || status >= 300) {
-          resolve({ kind: "api-error", message: `Admin API HTTP ${status}`, httpStatus: status });
-          return;
-        }
-        try {
-          resolve(JSON.parse(body) as RawUsageReport);
-        } catch {
-          resolve({ kind: "parse-error", message: "Failed to parse admin API response." });
-        }
-      });
-    });
-
-    req.on("timeout", () => { req.destroy(); resolve({ kind: "network-error", message: "Admin API request timed out." }); });
-    req.on("error", (e: Error) => resolve({ kind: "network-error", message: e.message }));
-    req.end();
-  });
-}
-
-function isError(v: RawUsageReport | ExtensionError): v is ExtensionError {
-  return typeof (v as ExtensionError).kind === "string";
-}
-
-export async function fetchAdminUsage(
-  adminKey: string
-): Promise<AdminSnapshot | ExtensionError> {
-  const report = await callAdminApi(adminKey, isoWeekAgo());
-  if (isError(report)) { return report; }
-
-  const buckets = report.data ?? [];
-  const todayPrefix = todayUtcMidnight();
-
-  let todayBucket: AdminUsageBucket | null = null;
-  const weekTotal: AdminUsageBucket = { startingAt: "", endingAt: "", inputTokens: 0, outputTokens: 0 };
-
-  for (const b of buckets) {
+  for (const b of report.data ?? []) {
     const summed = sumBucket(b);
-    weekTotal.inputTokens  += summed.inputTokens;
-    weekTotal.outputTokens += summed.outputTokens;
-    if (!weekTotal.startingAt) { weekTotal.startingAt = summed.startingAt; }
-    weekTotal.endingAt = summed.endingAt;
-
+    week.inputTokens += summed.inputTokens;
+    week.outputTokens += summed.outputTokens;
+    if (!week.startingAt) { week.startingAt = summed.startingAt; }
+    week.endingAt = summed.endingAt;
     if (summed.startingAt.startsWith(todayPrefix)) {
-      todayBucket = summed;
+      today = summed;
     }
   }
 
-  return { today: todayBucket, week: weekTotal, fetchedAt: new Date() };
+  return { today, week, fetchedAt: now };
 }
 
-export function isAdminError(
-  v: AdminSnapshot | ExtensionError
-): v is ExtensionError {
-  return typeof (v as ExtensionError).kind === "string";
-}
-
-// Format large token counts compactly: 1200000 → "1.2M", 45000 → "45k"
-export function formatTokens(n: number): string {
-  if (n >= 1_000_000) { return `${(n / 1_000_000).toFixed(1)}M`; }
-  if (n >= 1_000)     { return `${Math.round(n / 1_000)}k`; }
-  return `${n}`;
+export async function fetchAdminUsage(adminKey: string): Promise<AdminSnapshot | ExtensionError> {
+  const now = new Date();
+  // With bucket_width=1d the API returns 7 buckets per page by default. Request
+  // exactly WEEK_DAYS buckets starting WEEK_DAYS-1 days ago so today's bucket is
+  // always on the first page.
+  const qs = `starting_at=${encodeURIComponent(weekStartUtc(now))}&bucket_width=1d&limit=${WEEK_DAYS}`;
+  const report = await getJson<RawUsageReport>({
+    host: HOST,
+    path: `/v1/organizations/usage_report/messages?${qs}`,
+    headers: {
+      "x-api-key": adminKey,
+      "anthropic-version": ANTHROPIC_VERSION,
+    },
+    label: "Admin API",
+    authErrorMessage: "Admin API key rejected (401/403). Ensure you are using an sk-ant-admin-... key.",
+    timeoutMs: 15_000,
+  });
+  if (isExtensionError(report)) { return report; }
+  return aggregateBuckets(report, now);
 }

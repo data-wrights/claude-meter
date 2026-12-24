@@ -1,13 +1,12 @@
 import * as vscode from "vscode";
 import { ExtensionConfig } from "./types";
 
-const SECTION = "claudeMeter";
+export const SECTION = "claudeMeter";
 
 export function getConfig(): ExtensionConfig {
   const cfg = vscode.workspace.getConfiguration(SECTION);
   return {
     refreshIntervalMinutes: cfg.get<number>("refreshIntervalMinutes", 10),
-    manualToken: cfg.get<string>("manualToken", ""),
     accountUuid: cfg.get<string>("accountUuid", ""),
     statusBarPosition: cfg.get<"left" | "right">("statusBarPosition", "right"),
     statusBarPriority: cfg.get<number>("statusBarPriority", 100),
@@ -18,14 +17,15 @@ export function getConfig(): ExtensionConfig {
   };
 }
 
+/** Calls back with a predicate telling which `claudeMeter.*` keys changed. */
 export function onConfigChange(
-  callback: () => void,
+  callback: (affects: (key: string) => boolean) => void,
   disposables: vscode.Disposable[]
 ): void {
   vscode.workspace.onDidChangeConfiguration(
     (e) => {
       if (e.affectsConfiguration(SECTION)) {
-        callback();
+        callback((key) => e.affectsConfiguration(`${SECTION}.${key}`));
       }
     },
     undefined,

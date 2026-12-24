@@ -5,21 +5,19 @@ export class ErrorHandler {
   private thresholdNotifiedWindows = new Set<string>();
   private exhaustedWindows = new Set<string>();
 
+  /**
+   * Show a notification for errors that need user action. Callers should not
+   * await this: the promise only settles when the user dismisses the message.
+   */
   async handleError(error: ExtensionError): Promise<void> {
     switch (error.kind) {
       case "no-token": {
         const choice = await vscode.window.showWarningMessage(
           "Claude Meter: No authentication token found.",
-          "Enter Token",
-          "Open Settings"
+          "Enter Token"
         );
         if (choice === "Enter Token") {
           await vscode.commands.executeCommand("claudeMeter.configure");
-        } else if (choice === "Open Settings") {
-          await vscode.commands.executeCommand(
-            "workbench.action.openSettings",
-            "claudeMeter.manualToken"
-          );
         }
         break;
       }
@@ -31,11 +29,9 @@ export class ErrorHandler {
 
       case "rate-limited": {
         const retryStr = error.retryAfter
-          ? ` Retry after ${error.retryAfter.toLocaleTimeString()}.`
+          ? ` Retrying after ${error.retryAfter.toLocaleTimeString()}.`
           : "";
-        vscode.window.showInformationMessage(
-          `Claude Meter: Rate limited by Anthropic API.${retryStr}`
-        );
+        await vscode.window.showInformationMessage(`Claude Meter: ${error.message}${retryStr}`);
         break;
       }
 
@@ -45,17 +41,21 @@ export class ErrorHandler {
     }
   }
 
-  // Notify once when a window crosses the threshold; reset when it drops below
+  /** Notify once when a window crosses the threshold; reset when it drops below. A threshold of 1.0 or more disables this. */
   notifyIfHighUsage(
     utilization: number,
     windowKey: string,
     windowLabel: string,
     threshold: number
   ): void {
+    if (threshold >= 1) {
+      this.thresholdNotifiedWindows.clear();
+      return;
+    }
     if (utilization >= threshold) {
       if (!this.thresholdNotifiedWindows.has(windowKey)) {
         this.thresholdNotifiedWindows.add(windowKey);
-        vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           `Claude Meter: ${windowLabel} utilization is at ` +
             `${Math.round(utilization * 100)}% ` +
             `(threshold: ${Math.round(threshold * 100)}%).`
@@ -79,7 +79,7 @@ export class ErrorHandler {
       this.exhaustedWindows.delete(windowKey);
       if (notifyOnReset) {
         const pct = Math.round(utilization * 100);
-        vscode.window.showInformationMessage(
+        void vscode.window.showInformationMessage(
           `Claude Meter: Your ${windowLabel} limit just reset — you're back to ${pct}%.`
         );
       }

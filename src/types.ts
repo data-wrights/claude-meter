@@ -5,8 +5,8 @@ export interface UsageWindow {
 }
 
 export interface UsageApiResponse {
-  five_hour?: UsageWindow;
-  seven_day?: UsageWindow;
+  five_hour?: UsageWindow | null;
+  seven_day?: UsageWindow | null;
   seven_day_opus?: UsageWindow | null;
   seven_day_sonnet?: UsageWindow | null;
   extra_usage?: {
@@ -50,15 +50,23 @@ export interface TokenResult {
 export interface AdminUsageBucket {
   startingAt: string;
   endingAt: string;
-  inputTokens: number;  // uncached_input + cache_read
+  inputTokens: number;  // uncached input + cache creation + cache read
   outputTokens: number;
 }
 
 export interface AdminSnapshot {
   today: AdminUsageBucket | null;  // today's UTC bucket
-  week: AdminUsageBucket;          // rolling 7-day sum
+  week: AdminUsageBucket;          // last 7 UTC days, including today
   fetchedAt: Date;
 }
+
+// Whatever the extension last fetched successfully, tagged by account type
+export type AnySnapshot =
+  | { kind: "oauth";       data: UsageSnapshot }
+  | { kind: "admin";       data: AdminSnapshot }
+  | { kind: "enterprise";  data: EnterpriseSnapshot }
+  | { kind: "enterprise-unavailable" }
+  | null;
 
 // Structured error types
 export type ExtensionErrorKind =
@@ -76,10 +84,19 @@ export interface ExtensionError {
   httpStatus?: number;
 }
 
-// Extension configuration (mirrors package.json schema)
+export function isExtensionError(value: unknown): value is ExtensionError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as ExtensionError).kind === "string" &&
+    typeof (value as ExtensionError).message === "string"
+  );
+}
+
+// Extension configuration (mirrors package.json schema).
+// The manual token is not here: it lives in SecretStorage (see tokenProvider.ts).
 export interface ExtensionConfig {
   refreshIntervalMinutes: number;
-  manualToken: string;
   accountUuid: string;   // manual override for enterprise account UUID
   statusBarPosition: "left" | "right";
   statusBarPriority: number;
@@ -99,10 +116,18 @@ export type HistoryTuple = [
 ];
 
 // Daily aggregate — one entry per calendar day (local time)
-// OAuth:  slot1 = peak fiveHour % seen that day, slot2 = final sevenDay % that day
-// Admin:  slot1 = final today tokens / 1000, slot2 = null
+// OAuth:  slot1 = peak fiveHour % seen that day, slot2 = latest sevenDay % that day
+// Admin:  slot1 = peak (i.e. latest) today tokens / 1000, slot2 = null
 export type DailyAggregate = [
   string,        // [0] "YYYY-MM-DD"
   number | null, // [1] slot1
   number | null  // [2] slot2
 ];
+
+// Which account type the stored history belongs to (slot meanings differ)
+export type HistoryKind = "oauth" | "admin";
+
+export interface HistoryData {
+  recent: HistoryTuple[];
+  daily: DailyAggregate[];
+}
